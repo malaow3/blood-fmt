@@ -1,0 +1,1053 @@
+/// Conservative Blood formatter: token-stream over the lexer output.
+/// The author's line breaks are preserved; indentation, intra-line
+/// spacing and blank-line runs (max one) are normalized. Token text is
+/// never altered. Mirrors the reference AST-based formatter's rules
+/// with lexer heuristics where the AST carried parent types.
+namespace blood_fmt
+
+@derive(Eq, Copy, std.Show)
+pub enum BraceKind {
+    Other,
+    Block,
+    BraceList,
+    MatchBrace,
+    CatchBrace,
+}
+
+pub struct Pair {
+    pub open_idx: u64,
+    pub close_idx: u64,
+    pub opener: str,
+    pub kind: BraceKind,
+    pub multiline: bool,
+    pub transparent: bool,
+}
+
+priv const IND4: str = "    "
+
+priv fn is_keyword(text: str) -> bool {
+    text == "let" || text == "return" || text == "if" || text == "else"
+        || text == "match" || text == "for" || text == "while" || text == "loop"
+        || text == "fn" || text == "pub" || text == "priv" || text == "mut"
+        || text == "move"
+        || text == "provide" || text == "try" || text == "catch"
+        || text == "defer" || text == "in" || text == "is" || text == "namespace"
+        || text == "struct" || text == "enum" || text == "trait" || text == "impl"
+        || text == "type" || text == "const" || text == "layer"
+        || text == "service" || text == "fork" || text == "scope" || text == "race"
+        || text == "timeout" || text == "assert" || text == "fail"
+        || text == "break" || text == "continue" || text == "where" || text == "and"
+        || text == "or" || text == "not"
+}
+
+/// Previous non-comment token index, or u64::MAX.
+priv fn prev_sig(toks: Vec<Tok>, i: u64) -> u64 {
+    if i == 0u64 {
+        return std.u64.MAX
+    }
+    let j = i - 1u64
+    loop {
+        if toks[j].kind != .Comment {
+            return j
+        }
+        if j == 0u64 {
+            return std.u64.MAX
+        }
+        j -= 1u64
+    }
+}
+
+priv fn is_operand_end_basic(toks: Vec<Tok>, i: u64) -> bool {
+    if i == std.u64.MAX {
+        return false
+    }
+    let t = toks[i]
+    if t.kind == .Number || t.kind == .Str || t.kind == .Chr {
+        return true
+    }
+    if t.kind == .Ident && !is_keyword(t.text) {
+        return true
+    }
+    // Member names that collide with keywords (`std.test.x`, `a.view()`):
+    // an identifier right after `.` ends an operand regardless of spelling.
+    if t.kind == .Ident && i > 0u64 && toks[i - 1u64].text == "." {
+        return true
+    }
+    t.text == ")" || t.text == "]" || t.text == "?" || t.text == "}"
+}
+
+priv fn brace_kind(toks: Vec<Tok>, open_idx: u64, close_idx: u64) -> BraceKind {
+    if toks[open_idx].text != "{" {
+        return .Other
+    }
+    let prev = prev_sig(toks, open_idx)
+    if prev != std.u64.MAX {
+        let ptext = toks[prev].text
+        if ptext == "needs" || ptext == "fails" || ptext == "provide" {
+            return .BraceList
+        }
+        if ptext == "catch" {
+            return .CatchBrace
+        }
+        if ptext == "=>" {
+            return .Block
+        }
+    }
+    // Forward content scan: a match brace contains `=>` at depth 0
+    // quickly; block bodies do not (nested matches/closures sit at
+    // depth >= 1), except block_params right after the opener.
+    let fdepth: u64 = 0
+    let fk: u64 = open_idx + 1u64
+    loop {
+        if fk >= close_idx {
+            break
+        }
+        let tk = toks[fk]
+        if tk.text == "(" || tk.text == "[" || tk.text == "{" {
+            fdepth += 1u64
+        } else if tk.text == ")" || tk.text == "]" || tk.text == "}" {
+            fdepth -= 1u64
+        } else if fdepth == 0u64 && tk.text == ";" {
+            break
+        } else if fdepth == 0u64 && tk.text == "=>" {
+            if fk <= open_idx + 12u64 && tk.start_row == toks[open_idx].start_row {
+                return .Block
+            }
+            return .MatchBrace
+        }
+        fk += 1u64
+    }
+    let seen_match: bool = false
+    let seen_catch: bool = false
+    let seen_fn: bool = false
+    let seen_ctrl: bool = false
+    let depth: u64 = 0
+    if open_idx > 0u64 {
+        for k in 0..open_idx {
+            let j = open_idx - 1u64 - k
+            let t = toks[j]
+            if t.text == ")" || t.text == "]" || t.text == "}" {
+                depth += 1u64
+                continue
+            }
+            if t.text == "(" || t.text == "[" || t.text == "{" {
+                if depth == 0u64 {
+                    break
+                }
+                depth -= 1u64
+                continue
+            }
+            if depth == 0u64 {
+                if t.text == ";" {
+                    break
+                }
+                if t.kind == .Ident {
+                    if t.text == "match" {
+                        seen_match = true
+                    } else if t.text == "catch" {
+                        seen_catch = true
+                    } else if t.text == "fn" {
+                        seen_fn = true
+                    } else if t.text == "if" || t.text == "else" || t.text == "for"
+                        || t.text == "while" || t.text == "loop" || t.text == "try" {
+                        seen_ctrl = true
+                    }
+                }
+            }
+        }
+    }
+    // Trailing closure block (`call { move ev => ... }`): block_params
+    // on the opener line mark it a Block, not a brace list.
+    let k: u64 = open_idx + 1u64
+    loop {
+        if k >= toks.len() || k > open_idx + 12u64 || toks[k].start_row != toks[open_idx].start_row {
+            break
+        }
+        if toks[k].text == "=>" {
+            return .Block
+        }
+        k += 1u64
+    }
+    if seen_catch {
+        return .CatchBrace
+    }
+    if seen_match {
+        return .MatchBrace
+    }
+    if seen_fn || seen_ctrl {
+        return .Block
+    }
+    .BraceList
+}
+
+priv fn compute_pairs(toks: Vec<Tok>) -> Result<Vec<Pair>, str> {
+    let pairs: Vec<Pair> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind != .Punct {
+            continue
+        }
+        if t.text == "(" || t.text == "[" || t.text == "{" {
+            let idx = pairs.len()
+            pairs.push(move Pair {
+                open_idx: i,
+                close_idx: std.u64.MAX,
+                opener: t.text.clone(),
+                kind: .Other,
+                multiline: false,
+                transparent: false,
+            })
+            stack.push(idx)
+            continue
+        }
+        if t.text == ")" || t.text == "]" || t.text == "}" {
+            if stack.len() == 0u64 {
+                return .Err("unbalanced closing bracket at line ${t.start_row + 1u64}")
+            }
+            let top = stack[stack.len() - 1u64]
+            let want = if t.text == ")" {
+                "("
+            } else if t.text == "]" {
+                "["
+            } else {
+                "{"
+            }
+            if pairs[top].opener != want {
+                return .Err("mismatched bracket at line ${t.start_row + 1u64}")
+            }
+            let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+            pairs[top].close_idx = i
+            pairs[top].multiline = toks[pairs[top].open_idx].start_row != t.start_row
+        }
+    }
+    if stack.len() != 0u64 {
+        return .Err("unbalanced opening bracket")
+    }
+    for pi in 0..pairs.len() {
+        if pairs[pi].opener == "{" {
+            pairs[pi].kind = brace_kind(toks, pairs[pi].open_idx, pairs[pi].close_idx)
+        }
+    }
+    for pi in 0..pairs.len() {
+        let o = pairs[pi].open_idx
+        // Paren/bracket pairs, and struct-literal brace lists whose first
+        // field sits on the opener line, add no indent level (the level
+        // comes from the container that opened on that line instead).
+        let transparent_kind = pairs[pi].opener == "(" || pairs[pi].opener == "["
+            || (pairs[pi].opener == "{" && pairs[pi].kind == .BraceList)
+        if transparent_kind
+            && o + 1u64 < pairs[pi].close_idx
+            && toks[o + 1u64].start_row == toks[o].start_row {
+            pairs[pi].transparent = true
+        }
+    }
+    .Ok(pairs)
+}
+
+priv fn generic_flags(toks: Vec<Tok>) -> Vec<bool> {
+    let n = toks.len()
+    let flags: Vec<bool> = Vec.new()
+    for _i in 0..n {
+        flags.push(false)
+    }
+    for i in 0..n {
+        let t = toks[i]
+        if t.kind != .Punct || t.text != "<" {
+            continue
+        }
+        let prev = prev_sig(toks, i)
+        if prev == std.u64.MAX {
+            continue
+        }
+        let pt = toks[prev]
+        let prev_ok = (pt.kind == .Ident && !is_keyword(pt.text))
+            || pt.text == ">" || pt.text == ">>" || pt.text == "]"
+        if !prev_ok {
+            continue
+        }
+        let depth: u64 = 1
+        let inner: u64 = 0
+        let saw_ident: bool = false
+        let saw_paren_pair: bool = false
+        let found: u64 = std.u64.MAX
+        let j: u64 = i + 1u64
+        loop {
+            if j >= n {
+                break
+            }
+            let tj = toks[j]
+            let txt = tj.text
+            if tj.kind == .Ident {
+                saw_ident = true
+            }
+            if tj.kind == .Punct && (txt == "(" || txt == "[") {
+                inner += 1u64
+                saw_paren_pair = true
+                j += 1u64
+                continue
+            }
+            if tj.kind == .Punct && (txt == ")" || txt == "]") {
+                if inner == 0u64 {
+                    break
+                }
+                inner -= 1u64
+                j += 1u64
+                continue
+            }
+            if inner == 0u64 {
+                if txt == "<" {
+                    depth += 1u64
+                    j += 1u64
+                    continue
+                }
+                if txt == ">" {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        found = j
+                        break
+                    }
+                    j += 1u64
+                    continue
+                }
+                if txt == ">>" {
+                    if depth <= 2u64 {
+                        found = j
+                        break
+                    }
+                    depth -= 2u64
+                    j += 1u64
+                    continue
+                }
+                if tj.kind == .Punct && (txt == "{" || txt == "}" || txt == ";"
+                    || txt == "=>" || txt == "==" || txt == "!=" || txt == "&&"
+                    || txt == "||" || txt == "=" || txt == "+=" || txt == "-="
+                    || txt == "*=" || txt == "/=" || txt == "%=" || txt == "<<"
+                    || txt == "->" || txt == ">>=") {
+                    break
+                }
+                if tj.kind == .Ident {
+                    saw_ident = true
+                }
+            }
+            j += 1u64
+        }
+        if found == std.u64.MAX || (!saw_ident && !saw_paren_pair) {
+            continue
+        }
+        let after_ok = true
+        if found + 1u64 < n {
+            let at = toks[found + 1u64].text
+            after_ok = at == "(" || at == "{" || at == "," || at == ")" || at == "]"
+                || at == "=" || at == ":" || at == ";" || at == "}" || at == "->"
+                || at == ">>" || at == ">" || at == "." || at == "fails" || at == "needs"
+                || at == "where" || toks[found + 1u64].start_row > toks[found].start_row
+        }
+        if after_ok {
+            flags[i] = true
+            flags[found] = true
+        }
+    }
+    flags
+}
+
+priv fn postfix_q_flags(toks: Vec<Tok>) -> Vec<bool> {
+    let flags: Vec<bool> = Vec.new()
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.kind == .Punct && t.text == "?" {
+            flags.push(is_operand_end_basic(toks, prev_sig(toks, i)))
+        } else {
+            flags.push(false)
+        }
+    }
+    flags
+}
+
+/// Pipe-closure delimiters: a `|` after `(`, `,` or `:` whose matching
+/// `|` exists at the same bracket depth before a `{` or `->` block.
+priv fn pipe_flags(toks: Vec<Tok>) -> (Vec<bool>, Vec<bool>) {
+    let n = toks.len()
+    let delim: Vec<bool> = Vec.new()
+    let opening: Vec<bool> = Vec.new()
+    for _i in 0..n {
+        delim.push(false)
+        opening.push(false)
+    }
+    for i in 0..n {
+        let t = toks[i]
+        if t.kind != .Punct || t.text != "|" {
+            continue
+        }
+        let prev = prev_sig(toks, i)
+        if prev == std.u64.MAX {
+            continue
+        }
+        let ptext = toks[prev].text
+        if ptext != "(" && ptext != "," && ptext != ":" {
+            continue
+        }
+        let depth: u64 = 0
+        let j: u64 = i + 1u64
+        loop {
+            if j >= n {
+                break
+            }
+            let tj = toks[j]
+            if tj.kind == .Punct && (tj.text == "(" || tj.text == "[" || tj.text == "{") {
+                depth += 1u64
+                j += 1u64
+                continue
+            }
+            if tj.kind == .Punct && (tj.text == ")" || tj.text == "]" || tj.text == "}") {
+                if depth == 0u64 {
+                    break
+                }
+                depth -= 1u64
+                j += 1u64
+                continue
+            }
+            if depth == 0u64 && tj.kind == .Punct && tj.text == "|" {
+                delim[i] = true
+                opening[i] = true
+                delim[j] = true
+                break
+            }
+            if depth == 0u64 && tj.kind == .Punct && tj.text == ";" {
+                break
+            }
+            j += 1u64
+            if j > i + 500u64 {
+                break
+            }
+        }
+    }
+    (delim, opening)
+}
+
+priv fn row_in(rows: Vec<u64>, row: u64) -> bool {
+    for r in rows {
+        if r == row {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_lines(s: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() {
+            parts.push(s[start..].clone())
+            break
+        }
+        if s.byte(i) == '\n' {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parts
+}
+
+priv fn is_operand_end(toks: Vec<Tok>, i: u64, generic: Vec<bool>) -> bool {
+    if i == std.u64.MAX {
+        return false
+    }
+    let t = toks[i]
+    if t.text == ">" || t.text == ">>" {
+        return generic[i]
+    }
+    is_operand_end_basic(toks, i)
+}
+
+priv fn space_before_paren_keyword(text: str) -> bool {
+    text == "if" || text == "while" || text == "for" || text == "match"
+        || text == "return" || text == "catch" || text == "else"
+}
+
+priv fn is_binary_op(text: str) -> bool {
+    text == "=" || text == "==" || text == "!=" || text == "<=" || text == ">="
+        || text == "&&" || text == "||" || text == "+" || text == "-" || text == "*"
+        || text == "/" || text == "%" || text == "+=" || text == "-=" || text == "*="
+        || text == "/=" || text == "%=" || text == "=>" || text == "->" || text == "??"
+        || text == "&" || text == "|" || text == "<<" || text == ">>"
+        || text == "|=" || text == "&=" || text == "^="
+}
+
+/// Intra-line spacing between tokens at prev_i and cur_i (-1 prev2 in i64
+/// terms handled via u64::MAX for none). First matching rule wins.
+priv fn space_between(
+    toks: Vec<Tok>,
+    prev_i: u64,
+    cur_i: u64,
+    generic: Vec<bool>,
+    postfix_q: Vec<bool>,
+    pipe_delim: Vec<bool>,
+    pipe_open: Vec<bool>,
+) -> bool {
+    let prev = toks[prev_i]
+    let cur = toks[cur_i]
+    let p = prev.text
+    let c = cur.text
+    if c == "," || c == ")" || c == "]" || c == ";" {
+        return false
+    }
+    if p == "(" || p == "[" {
+        return false
+    }
+    if p == "|" && pipe_open[prev_i] {
+        if c != "->" && c != "{" {
+            return false
+        }
+    }
+    if p == "{" {
+        return c != "}"
+    }
+    if c == "." {
+        if (p == ">" || p == ">>") && generic[prev_i] {
+            return false
+        }
+        return !is_operand_end(toks, prev_i, generic)
+    }
+    if p == "." || p == "@" || p == "$" {
+        return false
+    }
+    if p == ":" || p == "," || p == ";" {
+        return true
+    }
+    if c == "}" {
+        return p != "{"
+    }
+    if c == ".." || c == "..=" || c == "..." || p == ".." || p == "..=" || p == "..." {
+        return false
+    }
+    // Postfix ? glues; prefix ? (bounds like ?Discard) glues after.
+    if c == "?" && postfix_q[cur_i] {
+        return false
+    }
+    if p == "?" && !postfix_q[prev_i] {
+        if cur.kind == .Ident || cur.kind == .Number {
+            return false
+        }
+    }
+    if c == "|" && pipe_delim[cur_i] && !pipe_open[cur_i] {
+        if is_operand_end(toks, prev_i, generic) || (p == "|" && pipe_open[prev_i]) {
+            return false
+        }
+    }
+    // Generics.
+    if c == "<" && generic[cur_i] {
+        return false
+    }
+    if p == "<" && generic[prev_i] {
+        return false
+    }
+    if c == ">" && generic[cur_i] {
+        return false
+    }
+    if c == ">>" && generic[cur_i] {
+        return false
+    }
+    if p == ">" && generic[prev_i] && c == "(" {
+        return false
+    }
+    if p == ">>" && generic[prev_i] && (c == "(" || c == ",") {
+        return false
+    }
+    // Unary prefix -, !, ~ when the token before prev is not an operand end.
+    if p == "-" || p == "!" || p == "~" {
+        let pp = prev_sig(toks, prev_i)
+        if pp == std.u64.MAX || !is_operand_end(toks, pp, generic) {
+            return false
+        }
+    }
+    if c == "(" {
+        if p == "scope" || p == "fork" || p == "continue" {
+            return false
+        }
+        if space_before_paren_keyword(p) {
+            return true
+        }
+        if is_operand_end(toks, prev_i, generic) {
+            return false
+        }
+        return true
+    }
+    if c == "[" && is_operand_end(toks, prev_i, generic) {
+        return false
+    }
+    if c == ":" {
+        return false
+    }
+    if is_binary_op(p) {
+        return true
+    }
+    if is_binary_op(c) || c == "<" || c == ">" {
+        return true
+    }
+    true
+}
+
+/// True when the `if`/`try` this else/catch belongs to is a sub-
+/// expression (`let x = if ... { } else`, `return if ...`), in which
+/// case else/catch lines continue at +4 instead of aligning. Scan
+/// backwards over the construct's then-block, then peek at the token
+/// before its `if`/`try` keyword (walking out through else-if chains).
+priv fn segment_has_let_or_assign(toks: Vec<Tok>, i: u64) -> bool {
+    if i == 0u64 {
+        return false
+    }
+    let depth: u64 = 0
+    for k in 0..i {
+        let j = i - 1u64 - k
+        let t = toks[j]
+        if t.text == ")" || t.text == "]" || t.text == "}" {
+            depth += 1u64
+            continue
+        }
+        if t.text == "(" || t.text == "[" || t.text == "{" {
+            if depth == 0u64 {
+                break
+            }
+            depth -= 1u64
+            continue
+        }
+        if depth == 0u64 {
+            if t.text == ";" {
+                break
+            }
+            if t.text == "if" || t.text == "try" {
+                if j == 0u64 {
+                    return false
+                }
+                let before = toks[prev_sig(toks, j)]
+                if before.text == "else" || before.text == "catch" {
+                    continue
+                }
+                return before.text == "=" || before.text == "return"
+                    || before.text == "(" || before.text == "," || before.text == "=>"
+                    || before.text == ":" || before.text == "let"
+            }
+        }
+    }
+    false
+}
+
+priv fn after_attribute(toks: Vec<Tok>, pair_at_close: Vec<u64>, pairs: Vec<Pair>, i: u64) -> bool {
+    // `) fn` where the paren pair is an attribute argument list: @name(...)
+    let prev = prev_sig(toks, i)
+    if prev == std.u64.MAX || toks[prev].text != ")" {
+        return false
+    }
+    let open_pi = pair_at_close[prev]
+    if open_pi == std.u64.MAX {
+        return false
+    }
+    let open_idx = pairs[open_pi].open_idx
+    let before = prev_sig(toks, open_idx)
+    if before == std.u64.MAX {
+        return false
+    }
+    let before2 = prev_sig(toks, before)
+    before2 != std.u64.MAX && toks[before2].text == "@"
+}
+
+/// Format Blood source. Err(_) is a human-readable refusal reason.
+pub fn format_source(src: str) -> Result<str, str> {
+    let toks = lex(src)?
+    let n = toks.len()
+    if n == 0u64 {
+        return .Ok(src.clone())
+    }
+    let pairs = compute_pairs(toks)?
+    let npairs = pairs.len()
+    let pair_at_open: Vec<u64> = Vec.new()
+    let pair_at_close: Vec<u64> = Vec.new()
+    for _i in 0..n {
+        pair_at_open.push(std.u64.MAX)
+        pair_at_close.push(std.u64.MAX)
+    }
+    for pi in 0..npairs {
+        pair_at_open[pairs[pi].open_idx] = pi
+        pair_at_close[pairs[pi].close_idx] = pi
+    }
+    // Sweep: immediate enclosing pair, multi-line container depth,
+    // expression-container-open flag.
+    let imm_pair: Vec<u64> = Vec.new()
+    let enc_multi: Vec<u64> = Vec.new()
+    let expr_open: Vec<bool> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if pair_at_close[i] != std.u64.MAX {
+            let _ = try { stack.pop()? } catch { std.NotFound { .. } => 0u64 }
+        }
+        let imm = if stack.len() == 0u64 { std.u64.MAX } else { stack[stack.len() - 1u64] }
+        imm_pair.push(imm)
+        let lvl: u64 = 0
+        let expr: bool = false
+        for pi in stack {
+            let pr = pairs[pi]
+            if pr.multiline && !pr.transparent {
+                lvl += 1u64
+                if pr.opener == "(" || pr.opener == "[" {
+                    expr = true
+                }
+            }
+        }
+        enc_multi.push(lvl)
+        expr_open.push(expr)
+        if pair_at_open[i] != std.u64.MAX {
+            stack.push(pair_at_open[i])
+        }
+    }
+    let generic = generic_flags(toks)
+    let postfix_q = postfix_q_flags(toks)
+    let (pipe_delim, pipe_open) = pipe_flags(toks)
+    // Arm-body extra levels for match/catch braces: per-pair arrow rows
+    // and arm-block pairs, applied in a second sweep below so tokens
+    // inside an arm block body skip the enclosing match's extra.
+    let arm_firsts: Vec<bool> = Vec.new()
+    let arm_pattern_starts: Vec<u64> = Vec.new()
+    for _i in 0..n {
+        arm_firsts.push(false)
+    }
+    let match_arrow_rows: Vec<Vec<u64>> = Vec.new()
+    let match_arm_blocks: Vec<Vec<u64>> = Vec.new()
+    let match_arrows: Vec<Vec<u64>> = Vec.new()
+    let pattern_zone: Vec<bool> = Vec.new()
+    for _i in 0..n {
+        pattern_zone.push(false)
+    }
+    for _pi in 0..npairs {
+        match_arrow_rows.push(Vec.new())
+        match_arm_blocks.push(Vec.new())
+        match_arrows.push(Vec.new())
+    }
+    for pi in 0..npairs {
+        let pr = pairs[pi]
+        if pr.kind != .MatchBrace && pr.kind != .CatchBrace {
+            continue
+        }
+        let arrows: Vec<u64> = Vec.new()
+        let arrow_rows: Vec<u64> = Vec.new()
+        for k in pr.open_idx + 1u64..pr.close_idx {
+            if imm_pair[k] == pi && toks[k].text == "=>" {
+                arrows.push(k)
+                arrow_rows.push(toks[k].start_row)
+            }
+        }
+        if arrows.len() == 0u64 {
+            continue
+        }
+        for a in arrows {
+            if a + 1u64 < n {
+                arm_firsts[a + 1u64] = true
+            }
+        }
+        // Pattern-start tokens: first token on each arrow's row at this
+        // depth (patterns starting with `.` included).
+        for a in arrows {
+            let arow = toks[a].start_row
+            let k: u64 = pr.open_idx + 1u64
+            loop {
+                if k >= pr.close_idx {
+                    break
+                }
+                if imm_pair[k] == pi && toks[k].start_row == arow {
+                    arm_pattern_starts.push(k)
+                    break
+                }
+                k += 1u64
+            }
+        }
+        // Block bodies starting on the arrow line (`pat => { ... }`) get
+        // their level from the block pair alone, not the arm extra.
+        let arm_blocks: Vec<u64> = Vec.new()
+        for q in pr.open_idx + 1u64..pr.close_idx {
+            if pair_at_open[q] != std.u64.MAX && pairs[pair_at_open[q]].kind == .Block
+                && imm_pair[q] == pi && row_in(arrow_rows, toks[q].start_row) {
+                arm_blocks.push(pair_at_open[q])
+            }
+        }
+        match_arrow_rows[pi] = arrow_rows
+        match_arm_blocks[pi] = arm_blocks
+        match_arrows[pi] = arrows.clone()
+        // Pattern zone: tokens at this depth before their arm's arrow
+        // (multi-line patterns align at arm level, no bonus).
+        let next_arrow: u64 = arrows[0]
+        for k in pr.open_idx + 1u64..pr.close_idx {
+            if imm_pair[k] != pi {
+                continue
+            }
+            if k == next_arrow {
+                let ai: u64 = 0
+                for a in arrows {
+                    if a == k {
+                        break
+                    }
+                    ai += 1u64
+                }
+                if ai + 1u64 < arrows.len() {
+                    next_arrow = arrows[ai + 1u64]
+                } else {
+                    next_arrow = std.u64.MAX
+                }
+                continue
+            }
+            if k < next_arrow {
+                pattern_zone[k] = true
+            }
+        }
+    }
+    let arm_extra: Vec<u64> = Vec.new()
+    let stack2: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if pair_at_close[i] != std.u64.MAX {
+            let _ = try { stack2.pop()? } catch { std.NotFound { .. } => 0u64 }
+        }
+        let extra: u64 = 0
+        for pi in stack2 {
+            let rows = match_arrow_rows[pi]
+            if rows.len() == 0u64 {
+                continue
+            }
+            // The extra level belongs to the arm whose body starts on
+            // the line after its arrow; find that arm (last arrow < i).
+            let arrows = match_arrows[pi]
+            let arm_arrow: u64 = std.u64.MAX
+            for a in arrows {
+                if a < i {
+                    arm_arrow = a
+                }
+            }
+            if arm_arrow == std.u64.MAX {
+                continue
+            }
+            let body_next_line = arm_arrow + 1u64 < n
+                && toks[arm_arrow + 1u64].start_row > toks[arm_arrow].start_row
+            if !body_next_line {
+                continue
+            }
+            // A block opener aligns with its header line (`if ...\n{`,
+            // arm-body blocks): no arm extra for the `{` token itself.
+            let open_pi = pair_at_open[i]
+            if open_pi != std.u64.MAX && pairs[open_pi].kind == .Block {
+                continue
+            }
+            if toks[i].start_row > rows[0] && !row_in(rows, toks[i].start_row) && !pattern_zone[i] {
+                let blocked: bool = false
+                for b in match_arm_blocks[pi] {
+                    if row_in(stack2, b) || pair_at_close[i] == b {
+                        blocked = true
+                    }
+                }
+                if !blocked {
+                    extra += 1u64
+                }
+            }
+        }
+        arm_extra.push(extra)
+        if pair_at_open[i] != std.u64.MAX {
+            stack2.push(pair_at_open[i])
+        }
+    }
+    // Item starts (heuristic, see module docs).
+    let starts_item: Vec<bool> = Vec.new()
+    for i in 0..n {
+        let t = toks[i]
+        let v = false
+        if i == 0u64 {
+            v = true
+        } else {
+            let pv = prev_sig(toks, i)
+            if pv != std.u64.MAX {
+                let ptext = toks[pv].text
+                if (ptext == "{" || ptext == ";" || ptext == "," || ptext == "}" || ptext == "=>")
+                    && t.text != "needs" && t.text != "fails" && t.text != "else"
+                    && t.text != "catch" {
+                    v = true
+                }
+                // A fresh statement after a complete previous statement
+                // (`foo()?` newline `bar()`): prev token ends an operand
+                // and this token is a word. Continuations start with
+                // operators/dots or follow operators/commas instead.
+                if (t.kind == .Ident || t.kind == .Number || t.kind == .Str
+                    || t.text == "(")
+                    && t.text != "else" && t.text != "catch"
+                    && t.text != "needs" && t.text != "fails" && t.text != "where" {
+                    if is_operand_end_basic(toks, pv)
+                        || (toks[pv].text == "?" && postfix_q[pv])
+                        || toks[pv].text == "break" || toks[pv].text == "continue" {
+                        v = true
+                    }
+                }
+                if row_in(arm_pattern_starts, i) {
+                    v = true
+                }
+                // Variant-led statement (`.Some(...)` as a block tail)
+                // vs chain continuation (`.with_x()`): variants are
+                // UpperCamel, chains are lowercase method names.
+                if t.text == "." && i + 1u64 < n && toks[i + 1u64].kind == .Ident {
+                    let nb = toks[i + 1u64].text.byte(0u64)
+                    if nb >= 'A' && nb <= 'Z' {
+                        v = true
+                    }
+                }
+                if t.kind == .Ident && (t.text == "fn" || t.text == "struct" || t.text == "enum"
+                    || t.text == "trait" || t.text == "impl" || t.text == "type"
+                    || t.text == "const" || t.text == "service" || t.text == "layer"
+                    || t.text == "test" || t.text == "namespace") && after_attribute(toks, pair_at_close, pairs, i) {
+                    v = true
+                }
+            }
+            if t.text == "@" || t.text == "pub" || t.text == "priv" {
+                v = true
+            }
+        }
+        starts_item.push(v)
+    }
+
+    // Emit.
+    let lines: Vec<str> = Vec.new()
+    let verbatim: Vec<bool> = Vec.new()
+    let cur: str = ""
+    let cur_verbatim: bool = false
+    let prev_i: u64 = std.u64.MAX
+    for i in 0..n {
+        let tok = toks[i]
+        if prev_i == std.u64.MAX {
+            // First token: split in case it is a multi-line string.
+            let parts = split_lines(tok.text)
+            cur = parts[0].clone()
+            cur_verbatim = parts.len() > 1u64
+            for part in parts[1..parts.len()] {
+                lines.push(move cur)
+                verbatim.push(cur_verbatim)
+                cur = part.clone()
+                cur_verbatim = true
+            }
+            prev_i = i
+            continue
+        }
+        let prev = toks[prev_i]
+        let orig_break = tok.start_row > prev.end_row
+        let gap_rows = tok.start_row - prev.end_row
+        let prev_pair = if prev_i < n { pair_at_open[prev_i] } else { std.u64.MAX }
+        let prev_open_multi = prev_pair != std.u64.MAX && pairs[prev_pair].multiline
+        let close_pi = pair_at_close[i]
+        let is_multi_closer = close_pi != std.u64.MAX && pairs[close_pi].multiline
+        let force_break = prev.kind == .Comment
+        if force_break || orig_break {
+            let blank = gap_rows >= 2u64 && !prev_open_multi && !is_multi_closer
+            lines.push(move cur)
+            verbatim.push(cur_verbatim)
+            if blank {
+                lines.push("")
+                verbatim.push(false)
+            }
+            let level = enc_multi[i] + arm_extra[i]
+            // Continuation bonus.
+            let bonus = true
+            if starts_item[i] {
+                bonus = false
+                // Non-first items in a transparent pair still continue.
+                let imm = imm_pair[i]
+                if imm != std.u64.MAX && pairs[imm].transparent && prev.text == "," {
+                    bonus = true
+                }
+            }
+            if prev.text == "(" || prev.text == "[" || prev.text == "{" {
+                bonus = false
+            }
+            if is_multi_closer {
+                bonus = false
+            }
+            let open_pi = pair_at_open[i]
+            if tok.text == "{" && open_pi != std.u64.MAX && pairs[open_pi].kind == .Block {
+                bonus = false
+            }
+            if arm_firsts[i] || (pattern_zone[i] && tok.text != "&&" && tok.text != "||") {
+                bonus = false
+            }
+            // expr_open no longer suppresses the bonus: binary-operator
+            // continuations inside counted parens still earn a level
+            // (`assert(a &&\n    b)`), and arg/field items are covered
+            // by starts_item.
+            if prev.kind == .Comment || tok.kind == .Comment {
+                bonus = false
+            }
+            if tok.text == "|" && !pipe_delim[i] {
+                // Or-pattern alternatives align at arm level; binary |
+                // continuations inside counted parens already lost the
+                // bonus via expr_open, so only suppress outside them.
+                if !expr_open[i] {
+                    bonus = false
+                }
+            }
+            if tok.text == "else" || tok.text == "catch" {
+                if !segment_has_let_or_assign(toks, i) {
+                    bonus = false
+                }
+            }
+            if bonus {
+                level += 1u64
+            }
+            cur = ""
+            for _k in 0..level {
+                cur.push(IND4)
+            }
+            cur_verbatim = false
+        }
+        // Append token text (splitting multi-line strings verbatim).
+        let need_space = if orig_break || force_break {
+            false
+        } else if prev.text == "," && tok.kind == .Number && tok.start_byte == prev.end_byte {
+            false
+        } else if tok.kind == .Comment {
+            let gap = tok.start_byte - prev.end_byte
+            for _k in 0..gap {
+                cur.push(" ")
+            }
+            false
+        } else {
+            space_between(toks, prev_i, i, generic, postfix_q, pipe_delim, pipe_open)
+        }
+        if need_space {
+            cur.push(" ")
+        }
+        let parts = split_lines(tok.text)
+        if parts.len() > 1u64 {
+            cur.push(parts[0].clone())
+            for part in parts[1..parts.len()] {
+                lines.push(move cur)
+                verbatim.push(cur_verbatim)
+                cur = part.clone()
+                cur_verbatim = true
+            }
+        } else {
+            cur.push(tok.text)
+        }
+        prev_i = i
+    }
+    lines.push(move cur)
+    verbatim.push(cur_verbatim)
+    // Join, stripping trailing whitespace except on verbatim lines.
+    let out: str = ""
+    for li in 0..lines.len() {
+        if li > 0u64 {
+            out.push("\n")
+        }
+        if verbatim[li] {
+            out.push(lines[li].clone())
+        } else {
+            out.push(lines[li].trim_end().clone())
+        }
+    }
+    if !out.ends_with("\n") {
+        out.push("\n")
+    }
+    .Ok(out)
+}

@@ -1,0 +1,4 @@
+.blood/
+.blood-db/
+.env
+.env.*

@@ -1,0 +1,376 @@
+/// Tokeniser for Blood source: flat tokens with byte ranges and rows.
+/// Strings (including interpolations and nested strings inside them) are
+/// single tokens, which keeps brace matching downstream trivially sound:
+/// brackets inside literals never enter the token stream.
+namespace blood_fmt
+
+@derive(Eq, Copy)
+pub enum Kind {
+    Ident,
+    Number,
+    Str,
+    Chr,
+    Comment,
+    Punct,
+}
+
+pub struct Tok {
+    pub text: str,
+    pub kind: Kind,
+    pub start_row: u64,
+    pub end_row: u64,
+    pub start_byte: u64,
+    pub end_byte: u64,
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+priv fn slice(src: str, a: u64, b: u64) -> str {
+    // Token boundaries can land inside a multi-byte char (punctuation
+    // fallback on a non-ASCII byte): floor to char boundaries so slicing
+    // never traps, widening to the whole char when the range is inside one.
+    let a2 = src.floor_char_boundary(a)
+    let b2 = src.floor_char_boundary(b)
+    if b2 > a2 {
+        return src[a2..b2].clone()
+    }
+    let e: u64 = a2 + 1u64
+    let end: u64 = if e <= b && !src.is_char_boundary(e) { b } else { e }
+    let end2 = src.floor_char_boundary(end)
+    if end2 > a2 {
+        return src[a2..end2].clone()
+    }
+    ""
+}
+
+/// Scan a normal "..." string starting at the opening quote; i/row are
+/// advanced past the closing quote. Interpolations are consumed with
+/// brace nesting and may contain nested strings and char literals.
+pub fn scan_quoted(src: str, mut i: u64, mut row: u64) -> Result<u64, str> {
+    let n = src.len()
+    i += 1u64
+    loop {
+        if i >= n {
+            return .Err("unterminated string")
+        }
+        let c = src.byte(i)
+        if c == '\\' {
+            if i + 1u64 >= n {
+                return .Err("unterminated string escape")
+            }
+            i += 2u64
+            continue
+        }
+        if c == '"' {
+            return .Ok(i + 1u64)
+        }
+        if c == '\n' {
+            // Blood quoted strings may span lines.
+            row += 1u64
+            i += 1u64
+            continue
+        }
+        if c == '$' && i + 1u64 < n && src.byte(i + 1u64) == '$' {
+            // `$$` is an escaped literal dollar, not interpolation.
+            i += 2u64
+            continue
+        }
+        if c == '$' && i + 1u64 < n && src.byte(i + 1u64) == '{' {
+            i += 2u64
+            let depth: u64 = 1
+            loop {
+                if i >= n {
+                    return .Err("unterminated interpolation")
+                }
+                let d = src.byte(i)
+                if d == '"' {
+                    let r = if i + 2u64 < n && src.byte(i + 1u64) == '"' && src.byte(i + 2u64) == '"' {
+                        scan_block_string(src, mut i, mut row)?
+                    } else {
+                        scan_quoted(src, mut i, mut row)?
+                    }
+                    i = r
+                    continue
+                }
+                if (d == 'r' || d == 'b' || d == 'c') && i + 1u64 < n && src.byte(i + 1u64) == '"' {
+                    if d == 'r' {
+                        let r = scan_raw_string(src, mut i)?
+                        i = r
+                    } else {
+                        i += 1u64
+                        let r = scan_quoted(src, mut i, mut row)?
+                        i = r
+                    }
+                    continue
+                }
+                if d == '{' {
+                    depth += 1u64
+                    i += 1u64
+                    continue
+                }
+                if d == '}' {
+                    depth -= 1u64
+                    i += 1u64
+                    if depth == 0u64 {
+                        break
+                    }
+                    continue
+                }
+                if d == '\n' {
+                    row += 1u64
+                    i += 1u64
+                    continue
+                }
+                if d == '\'' {
+                    i += 1u64
+                    loop {
+                        if i >= n {
+                            return .Err("unterminated char literal")
+                        }
+                        let e = src.byte(i)
+                        if e == '\\' {
+                            i += 2u64
+                            continue
+                        }
+                        i += 1u64
+                        if e == '\'' {
+                            break
+                        }
+                    }
+                    continue
+                }
+                i += 1u64
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_block_string(src: str, mut i: u64, mut row: u64) -> Result<u64, str> {
+    let n = src.len()
+    i += 3u64
+    loop {
+        if i + 2u64 >= n {
+            return .Err("unterminated block string")
+        }
+        let c = src.byte(i)
+        if c == '"' && src.byte(i + 1u64) == '"' && src.byte(i + 2u64) == '"' {
+            return .Ok(i + 3u64)
+        }
+        if c == '\n' {
+            row += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_raw_string(src: str, mut i: u64) -> Result<u64, str> {
+    // i points at 'r'; content runs to the next '"'. No escapes.
+    let n = src.len()
+    i += 2u64
+    loop {
+        if i >= n {
+            return .Err("unterminated raw string")
+        }
+        if src.byte(i) == '"' {
+            return .Ok(i + 1u64)
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_char(src: str, mut i: u64) -> Result<u64, str> {
+    let n = src.len()
+    i += 1u64
+    loop {
+        if i >= n {
+            return .Err("unterminated char literal")
+        }
+        let c = src.byte(i)
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        if c == '\'' {
+            return .Ok(i + 1u64)
+        }
+        if c == '\n' {
+            return .Err("unterminated char literal at end of line")
+        }
+        i += 1u64
+    }
+}
+
+priv fn scan_number(src: str, mut i: u64) -> u64 {
+    let n = src.len()
+    loop {
+        if i >= n {
+            return i
+        }
+        let c = src.byte(i)
+        if is_alnum(c) {
+            i += 1u64
+            continue
+        }
+        if c == '.' && i + 1u64 < n && is_digit(src.byte(i + 1u64)) {
+            i += 1u64
+            continue
+        }
+        if (c == '+' || c == '-') && i > 0u64 {
+            let p = src.byte(i - 1u64)
+            if p == 'e' || p == 'E' {
+                i += 1u64
+                continue
+            }
+        }
+        return i
+    }
+}
+
+/// Longest punctuation match at i, by bytes. `>>=`/`<<=` fold into
+/// `>>`/`<<` plus `=`; spacing rules treat the pieces through the
+/// generic/shift flags, and corpus style writes `>=` only adjacently.
+priv fn punct_len(src: str, i: u64) -> u64 {
+    let n = src.len()
+    let c0 = src.byte(i)
+    let c1 = if i + 1u64 < n { src.byte(i + 1u64) } else { 0u8 }
+    if c0 == '.' && c1 == '.' {
+        if i + 2u64 < n {
+            let c2 = src.byte(i + 2u64)
+            if c2 == '.' || c2 == '=' {
+                return 3u64
+            }
+        }
+        return 2u64
+    }
+    if c0 == '>' && c1 == '>' {
+        return 2u64
+    }
+    if c0 == '<' && c1 == '<' {
+        return 2u64
+    }
+    if (c0 == '-' && c1 == '>') || (c0 == '=' && c1 == '>')
+        || (c0 == '=' && c1 == '=') || (c0 == '!' && c1 == '=')
+        || (c0 == '<' && c1 == '=') || (c0 == '>' && c1 == '=')
+        || (c0 == '&' && c1 == '&') || (c0 == '|' && c1 == '|')
+        || (c0 == '?' && c1 == '?') || (c0 == '+' && c1 == '=')
+        || (c0 == '-' && c1 == '=') || (c0 == '*' && c1 == '=')
+        || (c0 == '/' && c1 == '=') || (c0 == '%' && c1 == '=')
+        || (c0 == '|' && c1 == '=') || (c0 == '&' && c1 == '=')
+        || (c0 == '^' && c1 == '=') {
+        return 2u64
+    }
+    1u64
+}
+
+/// Tokenise Blood source. Fails with a message on unterminated literals;
+/// callers must not format text the lexer rejected.
+pub fn lex(src: str) -> Result<Vec<Tok>, str> {
+    let n = src.len()
+    let toks: Vec<Tok> = Vec.new()
+    let i: u64 = 0
+    let row: u64 = 0
+    loop {
+        if i >= n {
+            break
+        }
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1u64
+            continue
+        }
+        if c == '\n' {
+            row += 1u64
+            i += 1u64
+            continue
+        }
+        let start = i
+        let start_row = row
+        // Shebang on the first line is a verbatim comment token.
+        if i == 0u64 && c == '#' && i + 1u64 < n && src.byte(i + 1u64) == '!' {
+            loop {
+                if i >= n || src.byte(i) == '\n' {
+                    break
+                }
+                i += 1u64
+            }
+            toks.push(move Tok { text: slice(src, start, i), kind: .Comment, start_row, end_row: start_row, start_byte: start, end_byte: i })
+            continue
+        }
+        if c == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            loop {
+                if i >= n || src.byte(i) == '\n' {
+                    break
+                }
+                i += 1u64
+            }
+            toks.push(move Tok { text: slice(src, start, i), kind: .Comment, start_row, end_row: start_row, start_byte: start, end_byte: i })
+            continue
+        }
+        if c == '"' {
+            let end = if i + 2u64 < n && src.byte(i + 1u64) == '"' && src.byte(i + 2u64) == '"' {
+                scan_block_string(src, mut i, mut row)?
+            } else {
+                scan_quoted(src, mut i, mut row)?
+            }
+            toks.push(move Tok { text: slice(src, start, end), kind: .Str, start_row, end_row: row, start_byte: start, end_byte: end })
+            i = end
+            continue
+        }
+        if c == '\'' {
+            let end = scan_char(src, mut i)?
+            toks.push(move Tok { text: slice(src, start, end), kind: .Chr, start_row, end_row: row, start_byte: start, end_byte: end })
+            i = end
+            continue
+        }
+        if is_alpha(c) {
+            // String prefixes r"..", b"..", c".." (i points at the prefix).
+            if (c == 'r' || c == 'b' || c == 'c') && i + 1u64 < n && src.byte(i + 1u64) == '"' {
+                let end = if c == 'r' && i + 3u64 < n && src.byte(i + 2u64) == '"' && src.byte(i + 3u64) == '"' {
+                    scan_block_string(src, mut i, mut row)?
+                } else if c == 'r' {
+                    scan_raw_string(src, mut i)?
+                } else {
+                    i += 1u64
+                    scan_quoted(src, mut i, mut row)?
+                }
+                toks.push(move Tok { text: slice(src, start, end), kind: .Str, start_row, end_row: row, start_byte: start, end_byte: end })
+                i = end
+                continue
+            }
+            // Raw identifier r#name.
+            if c == 'r' && i + 2u64 < n && src.byte(i + 1u64) == '#' && is_alpha(src.byte(i + 2u64)) {
+                i += 2u64
+            }
+            loop {
+                if i >= n || !is_alnum(src.byte(i)) {
+                    break
+                }
+                i += 1u64
+            }
+            toks.push(move Tok { text: slice(src, start, i), kind: .Ident, start_row, end_row: row, start_byte: start, end_byte: i })
+            continue
+        }
+        if is_digit(c) {
+            let j = scan_number(src, mut i)
+            toks.push(move Tok { text: slice(src, start, j), kind: .Number, start_row, end_row: row, start_byte: start, end_byte: j })
+            i = j
+            continue
+        }
+        let matched = punct_len(src, i)
+        i += matched
+        toks.push(move Tok { text: slice(src, start, i), kind: .Punct, start_row, end_row: row, start_byte: start, end_byte: i })
+    }
+    .Ok(toks)
+}

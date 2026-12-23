@@ -1,0 +1,140 @@
+/// blood-fmt: conservative formatter for Blood source.
+///
+/// Usage:
+///   blood-fmt FILE...        format files in place (directories are
+///                            walked recursively for *.blood)
+///   blood-fmt --check FILE.. list files that would change; exit 1 if any
+///   blood-fmt -              stdin -> stdout (no arguments does the same)
+///
+/// Exit codes: 0 ok, 1 = --check found differences, 2 = error
+/// (unparseable input is never written back).
+namespace blood_fmt
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        run()
+    }
+}
+
+priv fn usage() -> str {
+    let s = "usage: blood-fmt [--check] [FILE...]\n"
+    s.push("  FILE...  format in place; directories walk *.blood recursively\n")
+    s.push("  --check  list files that would change, exit 1 if any\n")
+    s.push("  -        read stdin, write formatted stdout (default with no files)\n")
+    s
+}
+
+priv fn collect_blood(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    for e in entries {
+        let child = std.path.join(path, e.name)
+        if e.kind is std.sys.FileKind.Dir {
+            collect_blood(child, mut out)?
+        } else if e.kind is std.sys.FileKind.File && e.name.ends_with(".blood") {
+            out.push(move child)
+        }
+    }
+}
+
+priv fn process_file(path: str, check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let src = std.sys.Fs.read_text(path)?
+        let formatted = match format_source(src) {
+            .Ok(f) => f,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("blood-fmt: $path: $msg")
+                return 2u8
+            }
+        }
+        if formatted == src {
+            return 0u8
+        }
+        if check {
+            std.sys.Stdio.write_out("$path\n")?
+            return 1u8
+        }
+        std.sys.write_text(path, formatted)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-fmt: $path: $kind")
+            2u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-fmt: $path: not valid UTF-8")
+            2u8
+        }
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        let check: bool = false
+        let files: Vec<str> = Vec.new()
+        for a in args {
+            if a == "--check" {
+                check = true
+            } else if a == "-h" || a == "--help" {
+                std.sys.Stdio.write_out(usage())?
+                return 0u8
+            } else {
+                files.push(a.clone())
+            }
+        }
+        if files.len() == 0u64 || (files.len() == 1u64 && files[0] == "-") {
+            let buf = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Stdio.read_in(mut buf)?
+                if n == 0u64 {
+                    break
+                }
+            }
+            let text = buf.to_str()?
+            let formatted = match format_source(text) {
+                .Ok(f) => f,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("blood-fmt: stdin: $msg")
+                    return 2u8
+                }
+            }
+            std.sys.Stdio.write_out(formatted)?
+            return 0u8
+        }
+        let targets: Vec<str> = Vec.new()
+        for f in files {
+            // A directory argument walks its *.blood files; anything else
+            // is treated as a file path (read errors surface per-file).
+            let is_dir = try {
+                let _entries = std.sys.Fs.list(f)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if is_dir {
+                collect_blood(f, mut targets)?
+            } else {
+                targets.push(f.clone())
+            }
+        }
+        let status: u8 = 0
+        for path in targets {
+            let s = process_file(path, check)
+            if s == 2u8 {
+                status = 2u8
+            } else if s == 1u8 && status != 2u8 {
+                status = 1u8
+            }
+        }
+        status
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("blood-fmt: $kind")
+            2u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-fmt: input is not valid UTF-8")
+            2u8
+        }
+    }
+}

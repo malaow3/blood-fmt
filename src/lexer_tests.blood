@@ -1,0 +1,36 @@
+namespace blood_fmt
+
+priv fn lex_ok(src: str) -> Vec<Tok> {
+    match lex(src) {
+        .Ok(toks) => toks,
+        .Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+test "lexes a simple function" {
+    let toks = lex_ok("pub fn f() -> u64 { 1 }")
+    assert toks.len() == 10u64
+    assert toks[0].text == "pub"
+    assert toks[9].text == "}"
+}
+
+test "strings with interpolation stay one token" {
+    let toks = lex_ok("let s = \"hi $$name $${f(x)}\"\n")
+    assert toks.len() == 4u64
+    assert toks[3].kind == .Str
+}
+
+test "comments and raw identifiers" {
+    let toks = lex_ok("// hi\nstd.r#test.TempDir\n")
+    assert toks.len() == 6u64
+    assert toks[0].kind == .Comment
+    assert toks[3].text == "r#test"
+}
+
+test "unterminated string is an error" {
+    let r = lex("let s = \"oops\n")
+    assert r is .Err(_)
+}

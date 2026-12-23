@@ -1,0 +1,44 @@
+namespace blood_fmt
+
+priv fn fmt_ok(src: str) -> str {
+    match format_source(src) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "formats messy spacing and indent" {
+    let src = "namespace fmttest\n\npub fn   greet(  ) -> str {\n\"hi\\n\"\n}\n"
+    let want = "namespace fmttest\n\npub fn greet() -> str {\n    \"hi\\n\"\n}\n"
+    assert fmt_ok(src) == want
+}
+
+test "well-formed input is unchanged" {
+    let src = "namespace hello_blood\n\npub fn greet() -> str {\n    \"hello\\n\"\n}\n"
+    assert fmt_ok(src) == src
+}
+
+test "pipe closure delimiters glue" {
+    let src = "fn f() {\n    xs.sort_by( |a: str,b: str| -> bool { a<b } )\n}\n"
+    let want = "fn f() {\n    xs.sort_by(|a: str, b: str| -> bool { a < b })\n}\n"
+    assert fmt_ok(src) == want
+}
+
+test "needs and fails clauses space" {
+    let src = "pub fn main() needs {std.sys.Stdio} fails {std.sys.IoError} {\nstd.sys.Stdio.write_out(\"x\")?\n}\n"
+    let want = "pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out(\"x\")?\n}\n"
+    assert fmt_ok(src) == want
+}
+
+test "unparseable input is refused" {
+    let r = format_source("let s = \"oops\n")
+    assert r is .Err(_)
+}
+
+test "unbalanced brackets are refused" {
+    let r = format_source("fn f() {\n    g(\n}\n")
+    assert r is .Err(_)
+}
