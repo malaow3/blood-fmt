@@ -1,8 +1,11 @@
 /// Conservative Blood formatter: token-stream over the lexer output.
 /// The author's line breaks are preserved; indentation, intra-line
 /// spacing and blank-line runs (max one) are normalized. Token text is
-/// never altered. Mirrors the reference AST-based formatter's rules
-/// with lexer heuristics where the AST carried parent types.
+/// never altered, with one exception: redundant semicolons are dropped
+/// (Blood style omits trailing `;`; a `;` is kept only where it separates
+/// two tokens on the same line). Mirrors the reference AST-based
+/// formatter's rules with lexer heuristics where the AST carried
+/// parent types.
 namespace blood_fmt
 
 @derive(Eq, Copy, std.Show)
@@ -931,6 +934,22 @@ pub fn format_source(src: str) -> Result<str, str> {
             }
             prev_i = i
             continue
+        }
+        // Drop redundant semicolons: style omits trailing `;`, and a newline
+        // (or `}`) already terminates the statement. A `;` is load-bearing
+        // only between two tokens on the same line (`a; b`), where the
+        // parser requires a separator or newline.
+        if tok.text == ";" && tok.kind == .Punct {
+            let nxt = i + 1u64
+            loop {
+                if nxt >= n || toks[nxt].kind != .Comment {
+                    break
+                }
+                nxt += 1u64
+            }
+            if nxt >= n || toks[nxt].text == ";" || toks[nxt].text == "}" || toks[nxt].start_row > tok.end_row {
+                continue
+            }
         }
         let prev = toks[prev_i]
         let orig_break = tok.start_row > prev.end_row

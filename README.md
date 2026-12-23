@@ -33,7 +33,10 @@ is sound). `src/format.blood` then walks the token stream:
   after `=>`, suppressed inside arm block bodies.
 - Line breaks are preserved (compiler/pkg corpus packs statements and
   fields per line deliberately); indentation, intra-line spacing and
-  blank-line runs (max one) are normalized. Token text is never altered.
+  blank-line runs (max one) are normalized. Token text is never altered,
+  except redundant semicolons: Blood style omits trailing `;`, so a `;`
+  is dropped when the next token is on a later line (or is `}`), and kept
+  only where it separates two tokens on the same line.
 
 Style rules were derived from the Blood repo itself (`examples/`, `std/`,
 `pkg/`, `compiler/`, `apps/`, `tools/`). Identity on that corpus with

@@ -33,6 +33,24 @@ test "needs and fails clauses space" {
     assert fmt_ok(src) == want
 }
 
+test "strips trailing semicolons" {
+    let src = "pub fn f() -> i64 {\n    let x = 1;\n    let y = 2;;\n    x + y;\n}\n"
+    let want = "pub fn f() -> i64 {\n    let x = 1\n    let y = 2\n    x + y\n}\n"
+    assert fmt_ok(src) == want
+}
+
+test "keeps semicolons between same-line statements" {
+    let src = "pub fn f() -> i64 {\n    let x = 1; let y = 2;\n    x + y\n}\n"
+    let want = "pub fn f() -> i64 {\n    let x = 1; let y = 2\n    x + y\n}\n"
+    assert fmt_ok(src) == want
+}
+
+test "strips semicolon before closing brace" {
+    let src = "pub fn f() -> i64 { return 1; }\n"
+    let want = "pub fn f() -> i64 { return 1 }\n"
+    assert fmt_ok(src) == want
+}
+
 test "unparseable input is refused" {
     let r = format_source("let s = \"oops\n")
     assert r is .Err(_)
